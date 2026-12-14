@@ -287,6 +287,12 @@ def load_state():
     st.session_state.card_formats   = cfg.get("card_formats",   {})   # クレジットカードCSVの列割り当て
     st.session_state.expense_rules  = cfg.get("expense_rules",  [])   # 利用先キーワード → 科目・店舗・除外
     st.session_state.expense_deleted_ids = cfg.get("expense_deleted_ids", [])  # 削除した明細（再取込で戻さない）
+    # upnow を手動登録したときに入った仮の料率30%は、実際の料率（6.48%＋1件99円）に置きかえる
+    if float(st.session_state.platform_fees.get("upnow", 0) or 0) == 30.0:
+        st.session_state.platform_fees["upnow"] = DEFAULT_PLATFORM_FEES["upnow"]
+    # 手取りが実売上より大きい行（日付が手取りに入った等）は計算し直して表示する
+    st.session_state.master_data, n_fixed = repair_impossible_net(st.session_state.master_data)
+    st.session_state._net_repaired = n_fixed
     st.session_state.state_loaded  = True
 
 st.set_page_config(
@@ -296,7 +302,7 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-PLATFORMS = ["よやクル", "インスタベース", "スペースマーケット", "よやっぴん", "カシカシ"]
+PLATFORMS = ["よやクル", "インスタベース", "スペースマーケット", "よやっぴん", "カシカシ", "upnow"]
 
 DEFAULT_PLATFORM_FEES = {
     "よやクル":         10.0,
@@ -304,6 +310,12 @@ DEFAULT_PLATFORM_FEES = {
     "スペースマーケット": 30.0,
     "よやっぴん":       30.0,   # ← 実際の料率は「設定 → 手数料設定」で変更してください
     "カシカシ":         25.0,   # CSVの「手数料率」列より（オーナー収益列があればそちらを優先）
+    "upnow":            6.48,   # サイト手数料2.98% ＋ 決済手数料3.5%（このほか1件ごとに99円）
+}
+
+# 料率とは別に、予約1件ごとにかかる固定の手数料（円）
+PLATFORM_FIXED_FEES = {
+    "upnow": 99,
 }
 
 # ─── プラットフォーム自動検出スキーマ ──────────────────────────────────────────
@@ -365,6 +377,22 @@ PLATFORM_SCHEMAS = {
         "payment_method": None,
         "status":         "ステータス",
         "cancel_fee":     "キャンセル料",              # キャンセル行はキャンセル料を売上とする
+        "bank_transfer_keywords": [],
+    },
+    "upnow": {
+        # 売上実績CSV（Shift-JIS）。手取りの列は無いので、料率＋1件99円で計算する。
+        # ※「振込予定日」は「2026年12月末」のような日付なので、手取りに使ってはいけない
+        "signature":      ["予約金額", "振込予定日", "スペースID"],
+        "date":           "予約成立日",
+        "usage_date":     "利用開始日",
+        "store":          "スペース名",
+        "amount":         "予約金額",
+        "refund":         None,
+        "discount":       None,
+        "booking_id":     "予約ID",
+        "customer":       "ゲスト名",
+        "net_amount":     None,
+        "payment_method": "支払い方法",
         "bank_transfer_keywords": [],
     },
 }
@@ -429,6 +457,58 @@ def is_bad_debt(df: pd.DataFrame) -> pd.Series:
     if df is None or df.empty or "入金ステータス" not in df.columns:
         return pd.Series([], dtype=bool) if df is None or df.empty else pd.Series(False, index=df.index)
     return df["入金ステータス"].fillna("") == BAD_DEBT_STATUS
+
+
+def looks_like_dates(series: pd.Series) -> bool:
+    """金額の列のはずなのに「2026年12月末」「2026/12/31」のような日付が入っているか"""
+    vals = series.dropna().astype(str).apply(lambda v: unicodedata.normalize("NFKC", v).strip())
+    vals = vals[vals != ""]
+    if vals.empty:
+        return False
+    date_like = vals.str.contains(r"\d{4}\s*[年/\-]\s*\d{1,2}", regex=True)
+    return bool(date_like.mean() >= 0.5)
+
+
+def calc_fee(platform: str, 実売上: pd.Series) -> Tuple[pd.Series, pd.Series, pd.Series]:
+    """手取りの列が無い媒体の手数料を、料率（％）＋1件ごとの固定額で計算する。
+    戻り値: (手数料, 手取り, 手数料率)"""
+    fee_rate = float(st.session_state.platform_fees.get(platform, DEFAULT_PLATFORM_FEES.get(platform, 30.0)))
+    fixed    = float(PLATFORM_FIXED_FEES.get(platform, 0))
+    実売上   = pd.to_numeric(実売上, errors="coerce").fillna(0)
+    手数料   = 実売上 * fee_rate / 100
+    if fixed:
+        # 固定額は売上がある予約だけにかける（手取りがマイナスにならないようにする）
+        手数料 = (手数料 + fixed).where(実売上 > 0, 手数料).clip(upper=実売上.clip(lower=0))
+    手取り   = 実売上 - 手数料
+    手数料率 = (手数料 / 実売上.replace(0, pd.NA) * 100).fillna(fee_rate).astype(float).round(1)
+    return 手数料, 手取り, 手数料率
+
+
+def repair_impossible_net(master: pd.DataFrame) -> Tuple[pd.DataFrame, int]:
+    """CSVで取り込んだ行のうち、手取りが実売上より大きい（ありえない）行を計算し直す。
+    以前、upnow の「振込予定日（2026年12月末）」が手取り 202,612円として入った件の修正用。"""
+    need = {"手取り", "実売上", "プラットフォーム"}
+    if master is None or master.empty or not need.issubset(master.columns):
+        return master, 0
+    手取り = pd.to_numeric(master["手取り"], errors="coerce")
+    実売上 = pd.to_numeric(master["実売上"], errors="coerce")
+    bad = (手取り > 実売上 + 1) & (実売上 >= 0)
+    if "データ種別" in master.columns:
+        bad &= master["データ種別"].astype(str).eq("CSV")
+    if not bad.any():
+        return master, 0
+    master = master.copy()
+    for c in ["手数料", "手取り", "手数料率"]:
+        if c in master.columns:
+            master[c] = pd.to_numeric(master[c], errors="coerce").astype(float)
+    for plat in master.loc[bad, "プラットフォーム"].astype(str).unique():
+        rows = bad & master["プラットフォーム"].astype(str).eq(plat)
+        手数料, 手取り_new, 率 = calc_fee(plat, master.loc[rows, "実売上"])
+        master.loc[rows, "手数料"]   = 手数料.values
+        master.loc[rows, "手取り"]   = 手取り_new.values
+        if "手数料率" in master.columns:
+            master.loc[rows, "手数料率"] = 率.values
+    return master, int(bad.sum())
 
 
 # ─── セッション初期化 ────────────────────────────────────────────────────────
@@ -877,15 +957,18 @@ def process_csv(df_raw: pd.DataFrame, platform: str) -> Tuple[int, int]:
     is_bank = 決済方法.apply(lambda v: any(k in str(v) for k in keywords)) if keywords else pd.Series(False, index=df_raw.index)
 
     # ── 手数料計算 ──
-    if _col(df_raw, schema.get("net_amount")):
-        手取り   = parse_amount(df_raw[schema["net_amount"]]).fillna(0)
+    net_col = _col(df_raw, schema.get("net_amount"))
+    if net_col and looks_like_dates(df_raw[net_col]):
+        # 日付の列が手取りに割り当てられている（例: upnow の「振込予定日」→ 202612円になる）
+        st.warning(f"⚠️ 手取りの列「{net_col}」は日付のようなので使わず、手数料率から計算しました。"
+                   "設定でCSVの列の割り当てを見直してください。")
+        net_col = None
+    if net_col:
+        手取り   = parse_amount(df_raw[net_col]).fillna(0)
         手数料   = (実売上 - 手取り).clip(lower=0)
         手数料率 = (手数料 / 実売上.replace(0, pd.NA) * 100).fillna(0).round(1)
     else:
-        fee_rate = float(st.session_state.platform_fees.get(platform, DEFAULT_PLATFORM_FEES.get(platform, 30.0)))
-        手数料率 = pd.Series(fee_rate, index=df_raw.index)
-        手数料   = 実売上 * fee_rate / 100
-        手取り   = 実売上 - 手数料
+        手数料, 手取り, 手数料率 = calc_fee(platform, 実売上)
 
     店舗 = df_raw[schema["store"]].astype(str).apply(lambda n: apply_store_mapping(platform, n))
     顧客名 = df_raw[schema["customer"]].astype(str) if _col(df_raw, schema.get("customer")) \
@@ -1262,10 +1345,16 @@ COLUMN_HINTS = {
 }
 
 
+MONEY_FIELDS = {"amount", "net_amount", "refund", "discount"}
+
+
 def _guess_col(cols: list, field: str) -> str:
     """列名からそれらしい列を推測（見つからなければ「（なし）」）"""
     for kw in COLUMN_HINTS.get(field, []):
         for c in cols:
+            # 「振込予定日」のような日付の列を、金額の欄に当てないようにする
+            if field in MONEY_FIELDS and str(c).endswith(("日", "日時")):
+                continue
             if kw in str(c):
                 return c
     return NONE_LABEL
@@ -1745,7 +1834,9 @@ elif page == "📥 データ取込":
                     "売上":    schema.get("amount"),
                     "返金":    schema.get("refund") or "なし",
                     "割引":    schema.get("discount") or "なし",
-                    "手取り":  schema.get("net_amount") or f"手数料率 {fee_rate}% から計算",
+                    "手取り":  schema.get("net_amount") or (
+                        f"手数料率 {fee_rate}% ＋ 1件{PLATFORM_FIXED_FEES[platform]}円 から計算"
+                        if PLATFORM_FIXED_FEES.get(platform) else f"手数料率 {fee_rate}% から計算"),
                     "予約ID":  schema.get("booking_id") or "自動生成（利用日＋店舗＋金額）",
                     "顧客名":  schema.get("customer") or "なし",
                     "決済方法": schema.get("payment_method") or "なし",
@@ -2515,7 +2606,8 @@ elif page == "⚙️ 設定":
     with tab2:
         st.subheader("プラットフォーム手数料率 (%)")
         st.caption("CSVに手取り（振込額）の列がある媒体は、CSVの実額を優先して手数料を計算します。"
-                   "列が無い媒体（よやクル・よやっぴん・カシカシ等）はここの料率で計算します。")
+                   "列が無い媒体（よやクル・よやっぴん・カシカシ等）はここの料率で計算します。"
+                   "upnow は料率のほかに、予約1件ごとに99円を引きます。")
         new_fees = dict(st.session_state.platform_fees)
         for plat in all_platforms():
             new_fees[plat] = st.number_input(
