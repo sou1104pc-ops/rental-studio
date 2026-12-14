@@ -427,12 +427,27 @@ def all_platforms() -> list:
     """組込み媒体＋手動登録した媒体（重複なし・PLATFORMS優先順）"""
     return PLATFORMS + [p for p in custom_schemas() if p not in PLATFORMS]
 
+# 去年1月〜来年12月（例: 2026年なら 2025-01〜2027-12）。来年の固定費・経費も先に入れられるようにする
 MONTH_OPTIONS = (
     pd.date_range(
         start=f"{datetime.now().year - 1}-01",
-        periods=24, freq="ME",
+        periods=36, freq="ME",
     ).strftime("%Y-%m").tolist()
 )
+_THIS_MONTH = datetime.now().strftime("%Y-%m")
+MONTH_DEFAULT_INDEX = MONTH_OPTIONS.index(_THIS_MONTH) if _THIS_MONTH in MONTH_OPTIONS else 0
+
+
+def copy_target_months(base_month: str) -> list:
+    """「同じ金額を他の月にもコピー」で選べる月（選んだ月以外）"""
+    return [m for m in MONTH_OPTIONS if m != base_month]
+
+
+def _select_year_months(state_key: str, base_month: str, year: str):
+    """「〇年の全12か月を選ぶ」ボタン用（on_click で呼ぶ）"""
+    cur = set(st.session_state.get(state_key, []))
+    cur |= {m for m in copy_target_months(base_month) if m.startswith(year)}
+    st.session_state[state_key] = sorted(cur)
 
 
 def ensure_deposit_cols(df: pd.DataFrame) -> pd.DataFrame:
@@ -2626,7 +2641,7 @@ elif page == "⚙️ 設定":
         with c1:
             sel_store = st.selectbox("店舗を選択", st.session_state.stores, key="fc_store")
         with c2:
-            sel_month = st.selectbox("月を選択", MONTH_OPTIONS, key="fc_month")
+            sel_month = st.selectbox("月を選択", MONTH_OPTIONS, index=MONTH_DEFAULT_INDEX, key="fc_month")
 
         cost_items = ["家賃", "光熱費", "人件費", "その他"]
         fc_key = f"{sel_store}_{sel_month}"
@@ -2638,10 +2653,26 @@ elif page == "⚙️ 設定":
                 min_value=0.0, step=1_000.0, format="%.0f",
                 key=f"fc_{item}_{fc_key}",
             )
+        fc_copy_to = st.multiselect(
+            "同じ金額を他の月にも入れる（任意）", copy_target_months(sel_month),
+            key=f"fc_copy_{fc_key}",
+            help="家賃など毎月同じ固定費は、ここで月を選ぶとまとめて保存できます。",
+        )
+        _years = sorted({m[:4] for m in MONTH_OPTIONS})
+        yc = st.columns(len(_years))
+        for i, y in enumerate(_years):
+            with yc[i]:
+                st.button(f"{y}年の全12か月を選ぶ", key=f"fc_year_{y}_{fc_key}",
+                          on_click=_select_year_months,
+                          args=(f"fc_copy_{fc_key}", sel_month, y))
+
         if st.button("固定費を保存", key="save_fc"):
-            st.session_state.fixed_costs[fc_key] = cost_vals
+            targets = [sel_month] + [m for m in fc_copy_to if m != sel_month]
+            for m in targets:
+                st.session_state.fixed_costs[f"{sel_store}_{m}"] = dict(cost_vals)
             save_state()
-            st.success(f"✅ {sel_store} / {sel_month} の固定費を保存（合計: {fmt_yen(sum(cost_vals.values()))}）")
+            st.success(f"✅ {sel_store} / {'、'.join(sorted(targets))} の固定費を保存"
+                       f"（1か月の合計: {fmt_yen(sum(cost_vals.values()))}）")
 
         if st.session_state.fixed_costs:
             st.divider()
@@ -2659,7 +2690,7 @@ elif page == "⚙️ 設定":
         st.subheader("事業全体の月別経費")
         st.caption("どの店舗にも属さない経費（プラットフォーム費・備品・LINE等）を月ごとに入力します。")
 
-        sel_month_b = st.selectbox("月を選択", MONTH_OPTIONS, key="bc_month")
+        sel_month_b = st.selectbox("月を選択", MONTH_OPTIONS, index=MONTH_DEFAULT_INDEX, key="bc_month")
         bc_key = sel_month_b
         existing_bc = st.session_state.business_costs.get(bc_key, {})
 
@@ -2688,10 +2719,27 @@ elif page == "⚙️ 設定":
             if k not in bc_vals:
                 bc_vals[k] = v
 
+        bc_copy_to = st.multiselect(
+            "同じ金額を他の月にも入れる（任意）", copy_target_months(sel_month_b),
+            key=f"bc_copy_{bc_key}",
+            help="月額費用など毎月同じ経費は、ここで月を選ぶとまとめて保存できます。",
+        )
+        _years_b = sorted({m[:4] for m in MONTH_OPTIONS})
+        ybc = st.columns(len(_years_b))
+        for i, y in enumerate(_years_b):
+            with ybc[i]:
+                st.button(f"{y}年の全12か月を選ぶ", key=f"bc_year_{y}_{bc_key}",
+                          on_click=_select_year_months,
+                          args=(f"bc_copy_{bc_key}", sel_month_b, y))
+
         if st.button("事業全体経費を保存", key="save_bc"):
-            st.session_state.business_costs[bc_key] = {k: v for k, v in bc_vals.items() if v > 0}
+            saved = {k: v for k, v in bc_vals.items() if v > 0}
+            targets = [sel_month_b] + [m for m in bc_copy_to if m != sel_month_b]
+            for m in targets:
+                st.session_state.business_costs[m] = dict(saved)
             save_state()
-            st.success(f"✅ {sel_month_b} の事業全体経費を保存（合計: {fmt_yen(sum(bc_vals.values()))}）")
+            st.success(f"✅ {'、'.join(sorted(targets))} の事業全体経費を保存"
+                       f"（1か月の合計: {fmt_yen(sum(saved.values()))}）")
 
         if st.session_state.business_costs:
             st.divider()
